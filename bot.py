@@ -14,7 +14,9 @@ import pytz
 
 from database import (
     init_db, get_program_day, increment_program_day,
-    save_workout, get_stats_last_7_days, get_total_stats,
+    save_workout, save_extra_workout,
+    get_stats_last_7_days, get_total_stats,
+    is_today_completed, get_today_reps,
 )
 from workout_plan import get_day_plan, get_day_note, get_total_reps
 from messages import get_morning_greeting, get_motivation
@@ -100,6 +102,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await start_next_set(query)
     elif query.data == "set_done":
         await handle_set_done(query)
+    elif query.data == "repeat_workout":
+        await start_repeat_workout(query)
 
 
 async def start_next_set(query):
@@ -131,26 +135,39 @@ async def handle_set_done(query):
         await query.message.reply_text("✅ Последний подход засчитан! Записываю результат...")
 
         program_day = session.get("program_day", get_program_day())
-        save_workout(
-            program_day=program_day,
-            sets=total_sets,
-            reps_per_set=reps_list,
-            completed=True,
-        )
-        increment_program_day()
+        is_repeat = session.get("is_repeat", False)
+
+        if is_repeat:
+            save_extra_workout(sets=total_sets, reps_per_set=reps_list)
+        else:
+            save_workout(
+                program_day=program_day,
+                sets=total_sets,
+                reps_per_set=reps_list,
+                completed=True,
+            )
+            increment_program_day()
 
         total = get_total_reps(reps_list)
         display_day = ((program_day - 1) % 180) + 1
         motivation = get_motivation()
+        today_total = get_today_reps()
+
+        repeat_note = f"\n➕ _Повторная тренировка! Итого за день: {today_total} отжиманий_" if is_repeat else ""
 
         final_text = (
             f"{motivation}\n\n"
             f"📊 *Результат дня {display_day}:*\n"
             f"   Подходов выполнено: {total_sets}\n"
-            f"   Итого отжиманий: {total}\n\n"
+            f"   Отжиманий в этой серии: {total}"
+            f"{repeat_note}\n\n"
             f"Увидимся завтра утром! 🌙"
         )
-        await query.message.reply_text(final_text, parse_mode="Markdown")
+        keyboard = [[InlineKeyboardButton("🔁 Повторить тренировку", callback_data="repeat_workout")]]
+        await query.message.reply_text(
+            final_text, parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
         session.clear()
     else:
         # Отдых перед следующим подходом
@@ -178,6 +195,41 @@ async def handle_set_done(query):
         keyboard = [[InlineKeyboardButton("✅ Сделано!", callback_data="set_done")]]
         await query.message.reply_text(text, parse_mode="Markdown",
                                        reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def start_repeat_workout(query):
+    """Запускает повторную тренировку текущего дня."""
+    # День уже сдвинулся, берём предыдущий
+    program_day = get_program_day() - 1
+    if program_day < 1:
+        program_day = 1
+    sets, reps_list = get_day_plan(program_day)
+    total = get_total_reps(reps_list)
+    today_done = get_today_reps()
+
+    session["program_day"] = program_day
+    session["reps_list"] = reps_list
+    session["current_set"] = 0
+    session["completed_sets"] = 0
+    session["is_repeat"] = True
+
+    sets_description = "\n".join(
+        [f"   Подход {i+1}: *{r}* отжиманий" for i, r in enumerate(reps_list)]
+    )
+    text = (
+        f"🔁 *Повторная тренировка!*\n\n"
+        f"Уже сделано сегодня: {today_done} отжиманий\n\n"
+        f"📋 *Повторяем план дня:*\n"
+        f"{sets_description}\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"💯 Ещё *{total} отжиманий*\n\n"
+        f"Готов? Поехали! 💪"
+    )
+    keyboard = [[InlineKeyboardButton("💪 Начинаем!", callback_data="start_workout")]]
+    await query.message.reply_text(
+        text, parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
 
 
 # ══════════════════════════════════════════════════════════════
@@ -273,11 +325,54 @@ async def cmd_progress(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, parse_mode="Markdown")
 
 
+async def cmd_repeat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Команда /repeat — запускает повторную тренировку текущего дня."""
+    if not is_today_completed():
+        await update.message.reply_text(
+            "ℹ️ Сегодняшняя тренировка ещё не выполнена.\n\n"
+            "Дождись утреннего сообщения или напиши /today чтобы увидеть план дня."
+        )
+        return
+
+    # День уже сдвинулся — берём предыдущий
+    program_day = get_program_day() - 1
+    if program_day < 1:
+        program_day = 1
+    sets, reps_list = get_day_plan(program_day)
+    total = get_total_reps(reps_list)
+    today_done = get_today_reps()
+
+    session["program_day"] = program_day
+    session["reps_list"] = reps_list
+    session["current_set"] = 0
+    session["completed_sets"] = 0
+    session["is_repeat"] = True
+
+    sets_description = "\n".join(
+        [f"   Подход {i+1}: *{r}* отжиманий" for i, r in enumerate(reps_list)]
+    )
+    text = (
+        f"🔁 *Повторная тренировка!*\n\n"
+        f"Уже сделано сегодня: *{today_done}* отжиманий\n\n"
+        f"📋 *Повторяем план дня:*\n"
+        f"{sets_description}\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"💯 Ещё *{total} отжиманий*\n\n"
+        f"Готов? Поехали! 💪"
+    )
+    keyboard = [[InlineKeyboardButton("💪 Начинаем!", callback_data="start_workout")]]
+    await update.message.reply_text(
+        text, parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "📌 *Команды бота:*\n\n"
         "/start — приветствие\n"
         "/today — план на сегодня\n"
+        "/repeat — повторить тренировку дня 🔁\n"
         "/stats — статистика за 7 дней\n"
         "/progress — общий прогресс по программе\n"
         "/help — эта справка\n\n"
@@ -298,6 +393,7 @@ def main():
     app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("progress", cmd_progress))
+    app.add_handler(CommandHandler("repeat", cmd_repeat))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CallbackQueryHandler(button_handler))
 
